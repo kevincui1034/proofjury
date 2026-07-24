@@ -43,6 +43,9 @@ CHECK_NAMES: dict = {
 #: but lockfile drift and unfinished work belong in the merge too.
 DEFAULT_ACTION_PROFILES: dict[str, list[str]] = {
     "merge": ["tests", "build", "preprod", "lockfile", "unfinished"],
+    # Push = code lands on a shared remote: the merge profile plus secrets —
+    # a hardcoded key leaks the moment it's pushed, even if never deployed.
+    "push": ["secrets", "tests", "build", "preprod", "lockfile", "unfinished"],
 }
 
 

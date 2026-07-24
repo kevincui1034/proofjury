@@ -363,3 +363,92 @@ def advisory_settings(repo_config: dict | None) -> dict:
     if isinstance(model, str) and model.strip():
         settings["model"] = model.strip()
     return settings
+
+
+#: Defaults for the repo-level ``.proofjury.toml [checkpoint]`` table —
+#: claim-of-done checkpoints (ROADMAP-intent.md). Recording is deterministic
+#: and free; LLM work (classification, intent review) only happens with a
+#: configured key and always in a detached background process.
+#: ``model`` deliberately NEVER inherits ``[advisory].model``: that override
+#: exists for low-volume deploy review; applying it at checkpoint volume
+#: would silently multiply cost.
+CHECKPOINT_DEFAULTS = {
+    "enabled": True,
+    "mode": "advise",                    # "passive" | "advise" | "active"
+    "min_diff_lines": 1,                 # smaller diffs → no checkpoint
+    "max_per_hour": 12,                  # rate cap on recorded checkpoints
+    "auto_inject_min_confidence": 0.7,   # ≥ → staged for next-prompt injection
+    "active_min_confidence": 0.85,       # active mode: ≥ tier-5 → continue-turn
+    "model": None,                       # None → the judge's resolved model
+}
+
+_CHECKPOINT_MODES = ("passive", "advise", "active")
+
+
+def checkpoint_settings(repo_config: dict | None) -> dict:
+    """The ``[checkpoint]`` table merged over ``CHECKPOINT_DEFAULTS``.
+    Malformed values fall back to the default for that key."""
+    settings = dict(CHECKPOINT_DEFAULTS)
+    table = (repo_config or {}).get("checkpoint")
+    if not isinstance(table, dict):
+        return settings
+    if isinstance(table.get("enabled"), bool):
+        settings["enabled"] = table["enabled"]
+    mode = table.get("mode")
+    if isinstance(mode, str) and mode.strip().lower() in _CHECKPOINT_MODES:
+        settings["mode"] = mode.strip().lower()
+    for key in ("min_diff_lines", "max_per_hour"):
+        value = table.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            settings[key] = value
+    for key in ("auto_inject_min_confidence", "active_min_confidence"):
+        value = table.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            settings[key] = min(1.0, max(0.0, float(value)))
+    model = table.get("model")
+    if isinstance(model, str) and model.strip():
+        settings["model"] = model.strip()
+    return settings
+
+
+def checkpoints_enabled(
+    repo_config: dict | None, env: Mapping[str, str] | None = None
+) -> bool:
+    """``PROOFJURY_NO_CHECKPOINT`` (any non-empty value) wins over config."""
+    if _env(env).get("PROOFJURY_NO_CHECKPOINT"):
+        return False
+    return checkpoint_settings(repo_config)["enabled"]
+
+
+#: Defaults for the repo-level ``.proofjury.toml [prefs]`` table — learned
+#: user preferences (ROADMAP-intent.md I4). Only ``active`` (human-approved)
+#: preferences are ever injected; candidates just wait in `proofjury prefs`.
+PREFS_DEFAULTS = {
+    "enabled": True,
+    "inject_at_session_start": True,
+    "graduation_min_corrections": 3,
+}
+
+
+def prefs_settings(repo_config: dict | None) -> dict:
+    """The ``[prefs]`` table merged over ``PREFS_DEFAULTS``."""
+    settings = dict(PREFS_DEFAULTS)
+    table = (repo_config or {}).get("prefs")
+    if not isinstance(table, dict):
+        return settings
+    for key in ("enabled", "inject_at_session_start"):
+        if isinstance(table.get(key), bool):
+            settings[key] = table[key]
+    value = table.get("graduation_min_corrections")
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+        settings["graduation_min_corrections"] = value
+    return settings
+
+
+def prefs_enabled(
+    repo_config: dict | None, env: Mapping[str, str] | None = None
+) -> bool:
+    """``PROOFJURY_NO_PREFS`` (any non-empty value) wins over config."""
+    if _env(env).get("PROOFJURY_NO_PREFS"):
+        return False
+    return prefs_settings(repo_config)["enabled"]

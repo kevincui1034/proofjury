@@ -26,7 +26,8 @@ import sys
 from pathlib import Path
 from typing import Mapping
 
-from .context import load_config
+from . import config as config_module
+from .context import _git, load_config
 from .envfile import parse_env_file
 from .gate import GateResult, run_gate
 from .judge.deterministic import compile_fix_steps
@@ -115,15 +116,28 @@ DEFAULT_MERGE_PATTERNS = [
     _cmd(r"gh\s+pr\s+merge\b"),
 ]
 
+#: Push-shaped commands. Which pushes actually gate is branch policy, not
+#: pattern matching: `[hook] gate_pushes` scopes it to the repo's default
+#: branch (the default — in CI-deploy workflows the push to main IS the
+#: deploy button), every branch, or off. Deletes/dry-runs never gate
+#: (see ``push_target_branch``). Pushes to prod-named refs or with tags
+#: still gate as deploy/release via ACTION_ORDER precedence.
+DEFAULT_PUSH_PATTERNS = [
+    _cmd(r"git\s+push\b"),
+]
+
 #: Precedence order for action matching: a command matching two groups is
-#: gated as the strictest story (deploy > release > merge).
-ACTION_ORDER = ("deploy", "release", "merge")
+#: gated as the strictest story (deploy > release > merge > push).
+ACTION_ORDER = ("deploy", "release", "merge", "push")
 _ACTION_DEFAULTS = {
     "deploy": DEFAULT_DEPLOY_PATTERNS,
     "release": DEFAULT_RELEASE_PATTERNS,
     "merge": DEFAULT_MERGE_PATTERNS,
+    "push": DEFAULT_PUSH_PATTERNS,
 }
-_ACTION_DEFAULT_ENABLED = {"deploy": True, "release": True, "merge": False}
+_ACTION_DEFAULT_ENABLED = {"deploy": True, "release": True, "merge": False, "push": True}
+#: `[hook]` toggle key per action ("push" pluralizes as "pushes").
+_ACTION_TOGGLE_KEYS = {"release": "gate_releases", "merge": "gate_merges", "push": "gate_pushes"}
 
 FINAL_INSTRUCTION = "Fix these, then re-run the original command."
 
@@ -210,6 +224,32 @@ PROOFJURY_TOML_TEMPLATE = """\
 # <action>_patterns / <action>_patterns_extra convention as deploy.
 # gate_releases = true
 # gate_merges = true
+#
+# git push: pushes to the repo's DEFAULT branch (main/master) are gated by
+# default — in CI-deploy workflows that push is the deploy button. Set to
+# "all" to gate every push (feature branches too, for push+PR teams), or
+# false to disable. Deletes, dry runs, and tag-only pushes never gate.
+# gate_pushes = "default-branch"   # "default-branch" | "all" | false
+
+[checkpoint]
+# Claim-of-done checkpoints: each agent turn that changed code is recorded;
+# the user's next message labels it (corrected / accepted). Deterministic
+# and free; LLM classification/review needs a configured key and runs in a
+# detached background process. Kill switch: PROOFJURY_NO_CHECKPOINT=1.
+# enabled = true
+# mode = "advise"        # "passive" (record only) | "advise" | "active"
+# min_diff_lines = 1
+# max_per_hour = 12
+# model = ""             # intent-review model; NEVER inherits [advisory].model
+
+[prefs]
+# Learned preferences graduate from ≥3 same-category corrections into
+# candidates; `proofjury prefs approve` activates them and they inject at
+# session start. Personal-only — never committed, never in AGENTS.md.
+# Kill switch: PROOFJURY_NO_PREFS=1.
+# enabled = true
+# inject_at_session_start = true
+# graduation_min_corrections = 3
 """
 
 #: Leading VAR=value assignments before the actual command word.
@@ -253,13 +293,31 @@ def action_enabled(config: dict, action: str) -> bool:
 
     Deploy is always on (the core product). Release defaults on, merge
     defaults off — toggled by ``[hook] gate_releases`` / ``gate_merges``.
+    Push is scoped by ``[hook] gate_pushes`` (see ``push_gate_mode``).
     """
     if action == "deploy":
         return True
-    value = (config.get("hook") or {}).get(f"gate_{action}s")
+    if action == "push":
+        return push_gate_mode(config) is not None
+    value = (config.get("hook") or {}).get(_ACTION_TOGGLE_KEYS[action])
     if isinstance(value, bool):
         return value
     return _ACTION_DEFAULT_ENABLED[action]
+
+
+def push_gate_mode(config: dict) -> str | None:
+    """Which pushes gate: "default-branch" (the default), "all", or None.
+
+    ``[hook] gate_pushes`` accepts "default-branch", "all", true (= "all"),
+    or false (off). Unrecognized values fall back to the default rather
+    than silently widening or disabling the gate.
+    """
+    value = (config.get("hook") or {}).get("gate_pushes")
+    if value is False:
+        return None
+    if value is True or value == "all":
+        return "all"
+    return "default-branch"
 
 
 def compile_deploy_patterns(
@@ -291,8 +349,10 @@ def compile_deploy_patterns(
 def match_action(command: str, config: dict) -> str | None:
     """The first enabled action whose patterns match ``command``.
 
-    Checked in ACTION_ORDER precedence (deploy > release > merge) so a
-    command matching two groups gates as the strictest story.
+    Checked in ACTION_ORDER precedence (deploy > release > merge > push)
+    so a command matching two groups gates as the strictest story. A
+    "push" match is pattern-shape only — branch policy (``push_gated``)
+    decides whether that particular push actually gates.
     """
     for action in ACTION_ORDER:
         if not action_enabled(config, action):
@@ -310,6 +370,68 @@ def match_action(command: str, config: dict) -> str | None:
 def is_deploy_command(command: str, patterns: list) -> bool:
     """``patterns`` may be regex strings or pre-compiled patterns."""
     return any(re.search(pattern, command) for pattern in patterns)
+
+
+#: The `git push …` segment of a shell command, up to the next separator.
+_PUSH_SEGMENT_RE = re.compile(r"git\s+push\b([^&|;\n]*)")
+
+#: Push flags that mean no code lands on a branch — never gated.
+_PUSH_NEVER_GATED_FLAGS = {"--dry-run", "-n", "--delete", "-d", "--tags"}
+
+
+def push_target_branch(command: str, root: Path) -> str | None:
+    """The branch a ``git push`` lands on, or None when nothing gate-worthy
+    lands anywhere: deletes, dry runs, tag-only pushes, or a target that
+    cannot be determined (e.g. not a git repository).
+
+    Heuristic token walk over the push segment — positional args are
+    ``remote [refspec…]``; a refspec's destination is the part after ``:``.
+    No refspec means the current branch (git's own default behavior).
+    """
+    segment = _PUSH_SEGMENT_RE.search(command)
+    if segment is None:
+        return None
+    tokens = segment.group(1).split()
+    if _PUSH_NEVER_GATED_FLAGS.intersection(tokens):
+        return None
+    positionals = [t for t in tokens if not t.startswith("-")]
+    dst = None
+    if len(positionals) > 1:  # remote + at least one refspec
+        src, sep, explicit = positionals[-1].partition(":")
+        if sep and not src:
+            return None  # ":branch" — a delete
+        dst = (explicit if sep else src).lstrip("+")
+        if dst.startswith("refs/tags/"):
+            return None
+        if dst.startswith("refs/heads/"):
+            dst = dst[len("refs/heads/"):]
+    if dst and dst != "HEAD":
+        return dst
+    current = (_git(root, "rev-parse", "--abbrev-ref", "HEAD") or "").strip()
+    return current if current and current != "HEAD" else None
+
+
+def default_branch(root: Path) -> str:
+    """The repo's default branch: origin's HEAD when known, else the first
+    of main/master that exists locally, else "main"."""
+    head = (_git(root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD") or "").strip()
+    if head:
+        return head.split("/", 1)[-1]
+    for name in ("main", "master"):
+        if _git(root, "show-ref", "--verify", "--quiet", f"refs/heads/{name}") is not None:
+            return name
+    return "main"
+
+
+def push_gated(command: str, root: Path, config: dict) -> bool:
+    """Branch policy for a push-matched command (see ``push_gate_mode``)."""
+    mode = push_gate_mode(config)
+    if mode is None:
+        return False
+    branch = push_target_branch(command, root)
+    if branch is None:
+        return False
+    return mode == "all" or branch == default_branch(root)
 
 
 # --------------------------------------------------------------------------
@@ -579,6 +701,8 @@ def _gate_command(
         action = match_action(command, config)
         if action is None:
             return None
+        if action == "push" and not push_gated(command, root, config):
+            return None
     except Exception:
         # Could not establish that this is a gated command — stay out of
         # the decision and let the normal permission flow handle it.
@@ -636,6 +760,140 @@ def handle_hook(payload: dict, root: Path, env: Mapping[str, str]) -> dict:
     # Gate passed: still no decision — auto-approving would silently
     # disable the user's Bash permission prompts for deploys.
     return no_decision_output()
+
+
+# --------------------------------------------------------------------------
+# Intent-alignment events (ROADMAP-intent.md) — Stop / UserPromptSubmit /
+# SessionStart. All three fail OPEN: these events are observation and
+# context delivery, and an internal error must never disturb the agent's
+# turn (the opposite polarity of the PreToolUse gate, which fails closed).
+# None of them ever emits a permission decision.
+# --------------------------------------------------------------------------
+
+
+def handle_stop_hook(payload: dict, root: Path, env: Mapping[str, str]) -> dict:
+    """Turn end = claim of done. Record a checkpoint (deterministic,
+    inline, fast); LLM review runs detached — except opt-in active mode,
+    which reviews inline and may ask the agent to continue ONCE."""
+    from . import checkpoint as checkpoint_module  # late import: keeps hook cold-start lean
+
+    try:
+        config = load_config(root)
+        if not config_module.checkpoints_enabled(config, env):
+            return {}
+        settings = config_module.checkpoint_settings(config)
+        record = checkpoint_module.record_checkpoint(
+            root,
+            env,
+            event="stop",
+            task=task_from_payload(payload),
+            session_id=payload.get("session_id"),
+        )
+        if record is None or settings["mode"] == "passive":
+            return {}
+        if settings["mode"] == "active" and not payload.get("stop_hook_active"):
+            # Opt-in latency: review inline so a high-confidence tier-5
+            # mismatch can send the agent back to work. stop_hook_active
+            # guards the once-per-turn cap (Claude Code sets it when a
+            # stop hook already blocked this turn).
+            findings = checkpoint_module.run_intent_review(root, env, record["id"])
+            actionable = [
+                f
+                for f in findings
+                if f["tier"] == 5
+                and f["confidence"] >= settings["active_min_confidence"]
+            ]
+            if actionable:
+                top = max(actionable, key=lambda f: f["confidence"])
+                checkpoint_module.mark_findings_sent(
+                    root, [(record["id"], int(top["id"].split("#")[1]))]
+                )
+                return {
+                    "decision": "block",
+                    "reason": (
+                        "Proofjury intent check — the work does not appear "
+                        f"to match the stated task: {top['concern']} "
+                        "Address this (or explain why it is correct), then finish."
+                    ),
+                }
+            return {}
+        # advise mode: review in a detached worker; findings are staged
+        # and drain at the next prompt.
+        if env.get("PROOFJURY_INTENT_SYNC"):
+            checkpoint_module.run_intent_review(root, env, record["id"])
+        else:
+            checkpoint_module.spawn_worker(
+                root, ["review", record["id"]], None, env
+            )
+        return {}
+    except Exception:
+        return {}
+
+
+def handle_prompt_hook(payload: dict, root: Path, env: Mapping[str, str]) -> dict:
+    """UserPromptSubmit: (1) deliver staged intent findings as context;
+    (2) hand the prompt to the background classifier, which labels the
+    previous checkpoint. The raw prompt is never persisted."""
+    from . import checkpoint as checkpoint_module
+
+    output: dict = {}
+    try:
+        config = load_config(root)
+        if not config_module.checkpoints_enabled(config, env):
+            return {}
+        settings = config_module.checkpoint_settings(config)
+        if settings["mode"] != "passive":
+            text, pending = checkpoint_module.drain_staged_findings(root)
+            if text:
+                output = {
+                    "hookSpecificOutput": {
+                        "hookEventName": "UserPromptSubmit",
+                        "additionalContext": text,
+                    }
+                }
+                checkpoint_module.mark_findings_sent(root, pending)
+        prompt = payload.get("prompt") or ""
+        if isinstance(prompt, str) and prompt.strip():
+            if env.get("PROOFJURY_INTENT_SYNC"):
+                checkpoint_module.classify_and_label(
+                    root, env, prompt, payload.get("session_id")
+                )
+            else:
+                checkpoint_module.spawn_worker(
+                    root,
+                    ["classify", "--session", str(payload.get("session_id") or "")],
+                    prompt,
+                    env,
+                )
+    except Exception:
+        return output or {}
+    return output
+
+
+def handle_session_start_hook(
+    payload: dict, root: Path, env: Mapping[str, str]
+) -> dict:
+    """SessionStart: inject ACTIVE (human-approved) preferences so the
+    agent codes to them from the first line — the whole point of I4."""
+    from .memory import prefs as prefs_module
+
+    try:
+        config = load_config(root)
+        if not config_module.prefs_enabled(config, env):
+            return {}
+        if not config_module.prefs_settings(config)["inject_at_session_start"]:
+            return {}
+        text = prefs_module.render_for_injection(prefs_module.active_prefs(root, env))
+        if not text:
+            return {}
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": text,
+            }
+        }
+    except Exception:
+        return {}
 
 
 # Cursor hook output uses snake_case keys (user_message/agent_message) per

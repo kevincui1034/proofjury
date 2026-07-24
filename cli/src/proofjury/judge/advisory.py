@@ -85,6 +85,10 @@ class AdvisoryInput:
     #: Deterministic blast-radius line from the reverse-import graph
     #: (impact.py) — empty when no changed file has dependents.
     impact_summary: str = ""
+    #: ACTIVE (human-approved) learned preferences (ROADMAP-intent.md I4)
+    #: — statements only. Empty list → the section is omitted entirely,
+    #: keeping pre-preference prompts byte-identical.
+    preferences: list[str] = field(default_factory=list)
 
     def to_prompt_text(self) -> str:
         lines = [
@@ -111,6 +115,10 @@ class AdvisoryInput:
                 self.impact_summary,
                 "",
             ]
+        if self.preferences:
+            lines.append("Active user preferences (weigh discoveries against these):")
+            lines += [f"- {statement}" for statement in self.preferences]
+            lines.append("")
         lines.append("Prior records in this repo (with outcome labels):")
         if self.priors:
             for prior in self.priors:

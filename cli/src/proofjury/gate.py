@@ -198,6 +198,25 @@ def _diff_lines(diff_excerpt: str) -> int:
     return sum(1 for line in diff_excerpt.splitlines() if line.strip())
 
 
+def _active_preference_statements(root: Path, env) -> list[str]:
+    """ACTIVE learned-preference statements for the advisory prompt
+    (ROADMAP-intent.md I4). Best-effort: any error → no section, and the
+    prompt is byte-identical to a pre-preference run."""
+    try:
+        from .config import prefs_enabled
+        from .memory import prefs as prefs_module
+
+        if not prefs_enabled(load_config(root), env):
+            return []
+        return [
+            p["statement"]
+            for p in prefs_module.active_prefs(root, env)
+            if p.get("statement")
+        ]
+    except Exception:
+        return []
+
+
 def _advisory_cache_hit(store: MemoryStore, repo_id: str, inputs_hash: str) -> bool:
     """True when the advisory judge already reviewed these exact inputs
     (same ``inputs_hash``, non-empty ``advisory_output``) — re-running the
@@ -483,6 +502,7 @@ def run_gate(
                 priors=_advisory_priors(store, run_context.repo_id, priors),
                 rejected_concerns=sorted(rejected.values()),
                 impact_summary=impact_note or "",
+                preferences=_active_preference_statements(root, env),
             )
             advisory_input_text = advisory_input.to_prompt_text()
             advisory_result = adv_engine.review(advisory_input)

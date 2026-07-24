@@ -13,11 +13,14 @@ from proofjury.cli import app
 from proofjury.gate import run_gate
 from proofjury.hooks import (
     DEFAULT_MERGE_PATTERNS,
+    DEFAULT_PUSH_PATTERNS,
     DEFAULT_RELEASE_PATTERNS,
     action_enabled,
+    default_branch,
     handle_hook,
     is_deploy_command,
     match_action,
+    push_target_branch,
 )
 from proofjury.memory.store import MemoryStore
 from proofjury.session import stamp
@@ -185,6 +188,97 @@ def test_release_patterns_extra_extends_defaults(tmp_repo, scrubbed_env):
     # defaults still apply alongside the extra
     still = {"tool_name": "Bash", "tool_input": {"command": "npm publish"}}
     assert "release" in _reason(handle_hook(still, tmp_repo.root, scrubbed_env))
+
+
+# -- push gating -------------------------------------------------------------
+
+
+def _committed_on(tmp_repo, branch: str) -> None:
+    tmp_repo.write("app.py", "print('hi')\n")
+    tmp_repo.git("add", ".")
+    tmp_repo.git("commit", "-q", "-m", "init")
+    tmp_repo.git("branch", "-M", branch)
+
+
+def test_push_patterns_and_precedence():
+    assert is_deploy_command("git push", DEFAULT_PUSH_PATTERNS)
+    assert is_deploy_command("git push -u origin feature/x", DEFAULT_PUSH_PATTERNS)
+    assert not is_deploy_command("echo 'git push'", DEFAULT_PUSH_PATTERNS)
+    # strictest story wins: prod-named refs are deploys, tags are releases
+    assert match_action("git push origin production", {}) == "deploy"
+    assert match_action("git push origin --tags", {}) == "release"
+    assert match_action("git push origin main", {}) == "push"
+    assert action_enabled({}, "push")  # default-branch mode is on by default
+    assert not action_enabled({"hook": {"gate_pushes": False}}, "push")
+
+
+def test_push_target_branch_parsing(tmp_repo):
+    _committed_on(tmp_repo, "feature/x")
+    root = tmp_repo.root
+    assert push_target_branch("git push origin main", root) == "main"
+    assert push_target_branch("git push -u origin HEAD:release/1.2", root) == "release/1.2"
+    assert push_target_branch("git push origin refs/heads/main", root) == "main"
+    # no refspec (or HEAD) → the current branch
+    assert push_target_branch("git push", root) == "feature/x"
+    assert push_target_branch("git push origin HEAD", root) == "feature/x"
+    # nothing gate-worthy lands on a branch:
+    assert push_target_branch("git push origin :dead", root) is None
+    assert push_target_branch("git push --delete origin dead", root) is None
+    assert push_target_branch("git push --dry-run origin main", root) is None
+
+
+def test_default_branch_fallback_without_origin(tmp_repo):
+    _committed_on(tmp_repo, "main")
+    assert default_branch(tmp_repo.root) == "main"
+    tmp_repo.git("checkout", "-q", "-b", "feature/y")
+    assert default_branch(tmp_repo.root) == "main"  # not the current branch
+
+
+def test_push_profile_includes_secrets():
+    assert resolve_check_profile({}, "push") == {
+        "secrets", "tests", "build", "preprod", "lockfile", "unfinished",
+    }
+
+
+def test_hook_gates_push_to_default_branch(tmp_repo, scrubbed_env):
+    _committed_on(tmp_repo, "main")
+    payload = {"tool_name": "Bash", "tool_input": {"command": "git push origin main"}}
+    reason = _reason(handle_hook(payload, tmp_repo.root, scrubbed_env))
+    assert "BLOCKED this push command" in reason
+    assert "tests_not_run" in reason
+    # bare `git push` on main resolves to the same branch and gates too
+    bare = {"tool_name": "Bash", "tool_input": {"command": "git push"}}
+    assert "BLOCKED this push command" in _reason(handle_hook(bare, tmp_repo.root, scrubbed_env))
+    # once code-readiness is stamped, no decision — normal flow applies
+    stamp(tmp_repo.root, "tests", 0, ["pytest"])
+    assert handle_hook(payload, tmp_repo.root, scrubbed_env) == NO_DECISION
+
+
+def test_hook_push_feature_branch_default_vs_all(tmp_repo, scrubbed_env):
+    _committed_on(tmp_repo, "main")
+    tmp_repo.git("checkout", "-q", "-b", "feature/z")
+    payload = {"tool_name": "Bash", "tool_input": {"command": "git push -u origin feature/z"}}
+    # default-branch mode: feature pushes are not gated
+    assert handle_hook(payload, tmp_repo.root, scrubbed_env) == NO_DECISION
+    # "all" opts feature branches in (push+PR teams)
+    tmp_repo.write(".proofjury.toml", '[hook]\ngate_pushes = "all"\n')
+    assert "BLOCKED this push command" in _reason(
+        handle_hook(payload, tmp_repo.root, scrubbed_env)
+    )
+
+
+def test_hook_push_gating_disabled(tmp_repo, scrubbed_env):
+    _committed_on(tmp_repo, "main")
+    tmp_repo.write(".proofjury.toml", "[hook]\ngate_pushes = false\n")
+    payload = {"tool_name": "Bash", "tool_input": {"command": "git push origin main"}}
+    assert handle_hook(payload, tmp_repo.root, scrubbed_env) == NO_DECISION
+
+
+def test_guard_push_cli_action_recorded(tmp_repo, monkeypatch):
+    monkeypatch.chdir(tmp_repo.root)
+    result = runner.invoke(app, ["guard", "push", "--no-exec", "--json"])
+    assert result.exit_code == 2  # tests_not_run
+    assert json.loads(result.stdout)["action_intercepted"] == "push"
 
 
 # -- recall is action-agnostic ----------------------------------------------

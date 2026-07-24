@@ -44,7 +44,7 @@ prior diagnosis: `↩ Recalled from chk_001`.
 
 | Path | What it is |
 |---|---|
-| [`cli/`](cli/) | The `proofjury` CLI (Python 3.11+, Apache-2.0): `guard`, `run`, `resolve`, `confirm`, `memory`, `init`, `status` |
+| [`cli/`](cli/) | The `proofjury` CLI (Python 3.11+, Apache-2.0): `guard`, `run`, `resolve`, `confirm`, `memory`, `init`, `status`, `checkpoint`, `prefs` |
 | [`demo-app/`](demo-app/) | An intentionally-broken agent-built app — the acceptance-test bed |
 | [`scripts/demo.sh`](scripts/demo.sh) | End-to-end demo: block → fix → allow → recurrence caught from memory |
 | [`landing/`](landing/) | proofjury.com landing page (Next.js, static export) |
@@ -73,4 +73,5 @@ Runs fully offline with no key. For LLM-written explanations, `proofjury login` 
 ## Docs
 
 - [`proofjury-full-scope.md`](proofjury-full-scope.md) — full venture scope
+- [`ROADMAP-intent.md`](ROADMAP-intent.md) — intent alignment: claim-of-done checkpoints + learned preferences
 - [`cli/TAXONOMY.md`](cli/TAXONOMY.md) — the deploy-time correctness failure taxonomy (open spec)
